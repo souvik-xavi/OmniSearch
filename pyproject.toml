@@ -1,0 +1,15 @@
+[project]
+name = "pro-rag-project"
+version = "0.1.0"
+description = "RAG project with ingestion, retrieval and a Gradio UI"
+requires-python = ">=3.12"
+dependencies = [
+    "chromadb",
+    "gradio",
+    "litellm",
+    "openai",
+    "pydantic",
+    "python-dotenv",
+    "tenacity",
+    "tqdm",
+]
