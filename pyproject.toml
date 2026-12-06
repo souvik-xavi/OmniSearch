@@ -10,6 +10,7 @@ dependencies = [
     "openai",
     "pydantic",
     "python-dotenv",
+    "rank-bm25>=0.2.2",
     "tenacity",
     "tqdm",
 ]

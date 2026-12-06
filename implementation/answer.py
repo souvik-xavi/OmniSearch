@@ -3,7 +3,9 @@ from dotenv import load_dotenv
 from chromadb import PersistentClient
 from litellm import completion
 from pydantic import BaseModel, Field
+import re
 from pathlib import Path
+from rank_bm25 import BM25Okapi
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 
@@ -25,6 +27,7 @@ chroma = PersistentClient(path=DB_NAME)
 collection = chroma.get_or_create_collection(collection_name)
 
 RETRIEVAL_K = 20
+RRF_K = 60  # reciprocal-rank-fusion constant; 60 is the standard default
 FINAL_K = 10
 
 SYSTEM_PROMPT = """
@@ -126,13 +129,54 @@ def merge_chunks(chunks, reranked):
     return merged
 
 
-def fetch_context_unranked(question):
+STOPWORDS = set(
+    "a an and are as at be but by can do does did for from has have how i in is it its me my "
+    "of on or our that the their them they this to us was we were what when where which who "
+    "whom why will with you your about tell give show".split()
+)
+
+
+def tokenize(text):
+    """Lowercase word tokens without filler words, so BM25 matches on meaningful terms."""
+    return [t for t in re.findall(r"\w+", text.lower()) if t not in STOPWORDS]
+
+
+def build_keyword_index():
+    """Load every chunk from Chroma once and index it for BM25 keyword search."""
+    data = collection.get(include=["documents", "metadatas"])
+    ids, docs, metas = data["ids"], data["documents"], data["metadatas"]
+    bm25 = BM25Okapi([tokenize(doc) for doc in docs]) if docs else None
+    return bm25, ids, docs, metas
+
+
+bm25_index, bm25_ids, bm25_docs, bm25_metas = build_keyword_index()
+
+
+def semantic_search(question, k=RETRIEVAL_K):
+    """Vector search: ranked list of (chunk_id, text, metadata)."""
     query = openai.embeddings.create(model=embedding_model, input=[question]).data[0].embedding
-    results = collection.query(query_embeddings=[query], n_results=RETRIEVAL_K)
-    chunks = []
-    for result in zip(results["documents"][0], results["metadatas"][0]):
-        chunks.append(Result(page_content=result[0], metadata=result[1]))
-    return chunks
+    r = collection.query(query_embeddings=[query], n_results=k)
+    return list(zip(r["ids"][0], r["documents"][0], r["metadatas"][0]))
+
+
+def keyword_search(question, k=RETRIEVAL_K):
+    """BM25 search: ranked list of (chunk_id, text, metadata). Great for names and exact terms."""
+    if bm25_index is None:
+        return []
+    scores = bm25_index.get_scores(tokenize(question))
+    top = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:k]
+    return [(bm25_ids[i], bm25_docs[i], bm25_metas[i]) for i in top if scores[i] > 0]
+
+
+def fetch_context_unranked(question):
+    """Hybrid search: fuse semantic and keyword rankings with reciprocal rank fusion."""
+    fused, items = {}, {}
+    for ranking in (semantic_search(question), keyword_search(question)):
+        for rank, (chunk_id, text, meta) in enumerate(ranking):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (RRF_K + rank + 1)
+            items[chunk_id] = (text, meta)
+    best = sorted(fused, key=fused.get, reverse=True)[:RETRIEVAL_K]
+    return [Result(page_content=items[i][0], metadata=items[i][1]) for i in best]
 
 
 def fetch_context(original_question, history=None):
