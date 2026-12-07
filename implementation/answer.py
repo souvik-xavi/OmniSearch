@@ -8,6 +8,9 @@ from pathlib import Path
 from rank_bm25 import BM25Okapi
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from . import memory
+from .cache import SemanticCache, get_cache_collection
+
 
 load_dotenv(override=True)
 
@@ -29,6 +32,8 @@ collection = chroma.get_or_create_collection(collection_name)
 RETRIEVAL_K = 20
 RRF_K = 60  # reciprocal-rank-fusion constant; 60 is the standard default
 FINAL_K = 10
+REWRITE_HISTORY = 6  # messages of history used to rewrite the query
+MIN_CHUNKS = 3  # fewest chunks to keep when shrinking an oversized prompt
 
 SYSTEM_PROMPT = """
 You are a knowledgeable, friendly assistant representing the company Insurellm.
@@ -77,11 +82,13 @@ Reply only with the list of ranked chunk ids, nothing else. Include all the chun
     return [chunks[i - 1] for i in order]
 
 
-def make_rag_messages(question, history, chunks):
+def make_rag_messages(question, history, chunks, summary=""):
     context = "\n\n".join(
         f"Extract from {chunk.metadata['source']}:\n{chunk.page_content}" for chunk in chunks
     )
     system_prompt = SYSTEM_PROMPT.format(context=context)
+    if summary:
+        system_prompt += f"\nSummary of the earlier part of this conversation:\n{summary}\n"
     return (
         [{"role": "system", "content": system_prompt}]
         + history
@@ -149,6 +156,8 @@ def build_keyword_index():
     return bm25, ids, docs, metas
 
 
+semantic_cache = SemanticCache(get_cache_collection(chroma))
+
 bm25_index, bm25_ids, bm25_docs, bm25_metas = build_keyword_index()
 
 
@@ -180,7 +189,8 @@ def fetch_context_unranked(question):
 
 
 def fetch_context(original_question, history=None):
-    rewritten_question = rewrite_query(original_question, history)
+    recent = (history or [])[-REWRITE_HISTORY:]
+    rewritten_question = rewrite_query(original_question, recent)
     print(rewritten_question)
     chunks1 = fetch_context_unranked(original_question)
     chunks2 = fetch_context_unranked(rewritten_question)
@@ -190,11 +200,50 @@ def fetch_context(original_question, history=None):
 
 
 @retry(wait=wait, stop=stop_after_attempt(2), reraise=True)
-def answer_question(question: str, history: list[dict] = []) -> tuple[str, list]:
+def answer_question(
+    question: str, history: list[dict] | None = None, summary: str = "", compactor=None
+) -> tuple[str, list]:
     """
-    Answer a question using RAG and return the answer and the retrieved context
+    Answer a question using RAG and return the answer and the retrieved context.
+
+    The whole prompt (system prompt, summary, history, retrieved chunks, question) must fit in
+    memory.MAX_PROMPT_TOKENS. If it does not, `compactor(fixed_tokens)` is asked to fold older
+    history into the summary; if it still does not fit, the least relevant chunks are dropped.
     """
+    history = history or []
+
+    # Only standalone questions are cached: with history, the same words can mean different things.
+    cache_embedding = None
+    if not history:
+        try:
+            cache_embedding = (
+                openai.embeddings.create(model=embedding_model, input=[question]).data[0].embedding
+            )
+            hit = semantic_cache.lookup(cache_embedding)
+            if hit:
+                answer, chunk_dicts = hit
+                print("semantic cache hit")
+                return answer, [Result(**c) for c in chunk_dicts]
+        except Exception as e:  # the cache must never break answering
+            print(f"semantic cache lookup failed: {e!r}")
+
     chunks = fetch_context(question, history)
-    messages = make_rag_messages(question, history, chunks)
+    messages = make_rag_messages(question, history, chunks, summary)
+
+    if memory.count_messages(messages) > memory.MAX_PROMPT_TOKENS:
+        if compactor and history:
+            fixed = memory.count_messages(make_rag_messages(question, [], chunks))
+            history, summary = compactor(fixed)
+            messages = make_rag_messages(question, history, chunks, summary)
+        while memory.count_messages(messages) > memory.MAX_PROMPT_TOKENS and len(chunks) > MIN_CHUNKS:
+            chunks = chunks[:-1]
+            messages = make_rag_messages(question, history, chunks, summary)
+
     response = completion(model=MODEL, messages=messages)
-    return response.choices[0].message.content, chunks
+    answer = response.choices[0].message.content
+    if cache_embedding is not None:
+        try:
+            semantic_cache.store(cache_embedding, question, answer, [c.model_dump() for c in chunks])
+        except Exception as e:
+            print(f"semantic cache store failed: {e!r}")
+    return answer, chunks

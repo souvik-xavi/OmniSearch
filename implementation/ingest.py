@@ -174,6 +174,9 @@ def create_embeddings(chunks):
     # Drop the old collection so re-running doesn't create duplicates
     if collection_name in [c.name for c in chroma.list_collections()]:
         chroma.delete_collection(collection_name)
+    # Cached answers were based on the old knowledge base, so drop them too
+    if "answer_cache" in [c.name for c in chroma.list_collections()]:
+        chroma.delete_collection("answer_cache")
 
     # Text to embed for each chunk
     texts = [chunk.page_content for chunk in chunks]
